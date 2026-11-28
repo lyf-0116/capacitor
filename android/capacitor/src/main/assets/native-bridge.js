@@ -93,7 +93,7 @@ var nativeBridge = (function (exports) {
                 try {
                     data = JSON.parse(data);
                 }
-                catch (ignored) {
+                catch (_a) {
                     // ignore
                 }
                 type = 'json';
@@ -363,7 +363,7 @@ var nativeBridge = (function (exports) {
                     }
                     return String(msg);
                 }
-                catch (e) {
+                catch (_a) {
                     return '';
                 }
             };
@@ -935,20 +935,26 @@ var nativeBridge = (function (exports) {
                 returnResult(result);
             };
             const returnResult = (result) => {
-                var _a, _b;
+                var _a, _b, _c;
                 if (cap.isLoggingEnabled && result.pluginId !== 'Console') {
                     cap.logFromNative(result);
                 }
                 // get the stored call, if it exists
                 try {
                     const storedCall = callbacks.get(result.callbackId);
+                    const isInvalidResult = result.success === undefined;
                     if (storedCall) {
                         // looks like we've got a stored call
-                        if (result.error) {
+                        if (!result.success) {
+                            const errorData = result.error ||
+                                {
+                                    message: 'Invalid plugin result received from native',
+                                    code: 'INVALID_PLUGIN_RESULT',
+                                };
                             // ensure stacktraces by copying error properties to an Error
-                            result.error = Object.keys(result.error).reduce((err, key) => {
+                            result.error = Object.keys(errorData).reduce((err, key) => {
                                 // use any type to avoid importing util and compiling most of .ts files
-                                err[key] = result.error[key];
+                                err[key] = errorData[key];
                                 return err;
                             }, new cap.Exception(''));
                         }
@@ -974,16 +980,21 @@ var nativeBridge = (function (exports) {
                             callbacks.delete(result.callbackId);
                         }
                     }
+                    else if (result.restored) {
+                        (_a = win === null || win === void 0 ? void 0 : win.console) === null || _a === void 0 ? void 0 : _a.warn(`Received restored result for expired callback id ${result.callbackId}`);
+                    }
                     else if (!result.success && result.error) {
                         // no stored callback, but if there was an error let's log it
-                        (_a = win === null || win === void 0 ? void 0 : win.console) === null || _a === void 0 ? void 0 : _a.warn(result.error);
+                        (_b = win === null || win === void 0 ? void 0 : win.console) === null || _b === void 0 ? void 0 : _b.warn(result.error);
                     }
-                    if (result.save === false) {
+                    if (result.save === false || !storedCall || isInvalidResult) {
+                        // Native restored calls can outlive the JS page that created them.
+                        // Drop any stale entry so an expired callback id cannot be reused.
                         callbacks.delete(result.callbackId);
                     }
                 }
                 catch (e) {
-                    (_b = win === null || win === void 0 ? void 0 : win.console) === null || _b === void 0 ? void 0 : _b.error(e);
+                    (_c = win === null || win === void 0 ? void 0 : win.console) === null || _c === void 0 ? void 0 : _c.error(e);
                 }
                 // always delete to prevent memory leaks
                 // overkill but we're not sure what apps will do with this data
@@ -1006,7 +1017,6 @@ var nativeBridge = (function (exports) {
                     });
                 });
             };
-            // eslint-disable-next-line @typescript-eslint/no-unused-vars
             cap.withPlugin = (_pluginId, _fn) => dummy;
             cap.Exception = CapacitorException;
             initEvents(win, cap);

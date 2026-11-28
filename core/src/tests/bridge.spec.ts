@@ -114,6 +114,46 @@ describe('bridge', () => {
     });
   });
 
+  it('android resolves concurrent native promises independently', async () => {
+    const messages: any[] = [];
+    win.androidBridge = {
+      postMessage: (message) => {
+        messages.push(JSON.parse(message));
+      },
+    };
+    initBridge(win);
+
+    cap = createCapacitor(win);
+    const first = cap.nativePromise('id', 'method', { call: 1 });
+    const second = cap.nativePromise('id', 'method', { call: 2 });
+
+    const [firstCall, secondCall] = messages;
+    cap.fromNative({ callbackId: secondCall.callbackId, success: true, data: { call: 2 } });
+    cap.fromNative({ callbackId: firstCall.callbackId, success: true, data: { call: 1 } });
+
+    await expect(first).resolves.toEqual({ call: 1 });
+    await expect(second).resolves.toEqual({ call: 2 });
+  });
+
+  it('android rejects an invalid native result and clears the callback', async () => {
+    const messages: any[] = [];
+    win.androidBridge = {
+      postMessage: (message) => {
+        messages.push(JSON.parse(message));
+      },
+    };
+    initBridge(win);
+
+    cap = createCapacitor(win);
+    const promise = cap.nativePromise('id', 'method');
+    const callbackId = messages[0].callbackId;
+
+    cap.fromNative({ callbackId, data: null } as any);
+    cap.fromNative({ callbackId, success: true, data: { late: true } });
+
+    await expect(promise).rejects.toMatchObject({ code: 'INVALID_PLUGIN_RESULT' });
+  });
+
   const mockAndroidPluginResult = (pluginResult: PluginResult) => {
     win.androidBridge = {
       postMessage: (m) => {

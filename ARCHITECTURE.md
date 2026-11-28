@@ -931,9 +931,10 @@ The legacy `@JavascriptInterface` path is used when the feature is unavailable, 
 Responses take the inverse path in `sendResponseMessage`: `replyProxy.postMessage(json)`
 when available (received by `androidBridge.onmessage` in `native-bridge.js`), otherwise
 `webView.post(() -> webView.evaluateJavascript("window.Capacitor.fromNative(" + json + ")", null))`.
-A call whose `callbackId` is the dangling sentinel `"-1"` is routed to
-`bridge.getApp().fireRestoredResult(data)` — that is the process-death restoration path,
-where a result arrives for a call whose JS callback no longer exists.
+Restored calls carry their original callback id and also fire
+`bridge.getApp().fireRestoredResult(data)`, covering both a surviving web view and the
+reloaded-web-view process-death path. The dangling sentinel `"-1"` is only used when
+restoring instance state written by older Capacitor versions.
 
 ### 6.3 Plugin model
 
@@ -952,7 +953,10 @@ public class CameraPlugin extends Plugin {
   registration time (`Class.getMethods()` + annotation scan), then invokes by reflection.
 - `@PermissionCallback` and `@ActivityCallback` mark the methods the AndroidX
   `ActivityResult`/permission flows call back into; `Bridge.registerForActivityResult`
-  wires the launchers in `initializeActivityLaunchers()`.
+  wires the launchers in `initializeActivityLaunchers()`. In-flight activity calls are
+  kept per plugin and callback name, then popped last-in-first-out, matching Android's
+  activity stack when a plugin launches more than one result contract before either
+  returns.
 - `@CapacitorPlugin(requestCodes = …)` is the deprecated legacy path, kept so plugins
   wrapping third-party SDKs that still use `onActivityResult` request codes keep working.
   `BridgeActivity` tries the legacy route first and falls through to the AndroidX flow.
@@ -1065,24 +1069,37 @@ camera capture, a file picker. On return the web view reloads from scratch, so t
 callback the original call belonged to no longer exists. Capacitor preserves the *native*
 half of that call and delivers the result through a side channel.
 
-`Bridge.saveInstanceState(Bundle)` persists `pluginCallForLastActivity` — the call that
-started an activity — as four entries: the plugin id, method name, the options JSON, and
-a plugin-supplied `Bundle` from `Plugin.saveInstanceState()`. `BridgeActivity` calls it
-from `onSaveInstanceState`.
+`Bridge` keeps every activity-originated call in a bounded in-flight queue, grouped by
+plugin id and the `@ActivityCallback` method that will receive the result. This is
+necessary because a page can launch a camera and a picker before either returns; a single
+"last call" slot would hand both results to the most recent call and leave the other
+promise pending. Starting more than ten concurrent activity calls rejects the new call
+with `ACTIVITY_CALL_LIMIT` rather than silently dropping a queued result.
+
+`Bridge.saveInstanceState(Bundle)` persists each queued call with its callback name,
+plugin id, method name, original callback id, options JSON, and the plugin-supplied
+`Bundle` from `Plugin.saveInstanceState(PluginCall)`. The new overload defaults to the
+legacy no-argument `Plugin.saveInstanceState()`, so plugins that only implement the
+single-call hook keep working. Options share a 256 KiB Bundle budget; beyond that the
+original JSON is written to an app-private cache file and only its path stays in the
+Bundle. This avoids the Binder transaction limit without dropping any in-flight call.
 
 `Bridge.restoreInstanceState(Bundle)` (invoked from `Bridge.Builder.create` when an
-instance state was supplied) rebuilds a `PluginCall` from those entries and hands the
-plugin's own `Bundle` back via `Plugin.restoreState(Bundle)`.
+instance state was supplied) rebuilds the queue with the original callback ids and marks
+the calls as restored. It hands each plugin's saved `Bundle` back once via
+`Plugin.restoreState(Bundle)`, rather than requiring a plugin to understand multiple
+saved calls.
 
-The rebuilt call is given `PluginCall.CALLBACK_ID_DANGLING` — the literal `"-1"` — because
-there is no JS callback to resolve. `MessageHandler.sendResponseMessage` branches on that
-id and routes the result to `bridge.getApp().fireRestoredResult(data)` instead of the web
-view, which surfaces it through `App.AppRestoredListener`. The `@capacitor/app` plugin
-exposes this to JS as the `appRestoredResult` event.
+`MessageHandler.sendResponseMessage` still routes restored results to
+`bridge.getApp().fireRestoredResult(data)` for `App.AppRestoredListener` (the
+`@capacitor/app` plugin's `appRestoredResult` event). If the web view survived activity
+recreation, the same result is also delivered to the original JS callback id. If neither
+side exists after process death, `native-bridge` treats the response as stale, rejects
+any matching stored call, and deletes the callback entry instead of retaining it.
 
-So the `"-1"` sentinel means two different things depending on direction: outbound from
-JS it means "fire and forget, no callback stored" (§4.3); inbound from native it means
-"this result has no live callback, route it to the restored-result listener".
+The `"-1"` sentinel keeps two legacy meanings depending on direction: outbound from JS
+it means "fire and forget, no callback stored" (§4.3); inbound from native it means a
+call restored from instance state written by an older Capacitor version.
 
 ### 6.8 SystemBars and edge-to-edge
 

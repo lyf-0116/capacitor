@@ -39,13 +39,21 @@ import com.getcapacitor.util.InternalUtils;
 import com.getcapacitor.util.PermissionHelper;
 import com.getcapacitor.util.WebColor;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -76,9 +84,22 @@ public class Bridge {
     private static final String BUNDLE_LAST_PLUGIN_CALL_METHOD_NAME_KEY = "capacitorLastActivityPluginMethod";
     private static final String BUNDLE_PLUGIN_CALL_OPTIONS_SAVED_KEY = "capacitorLastPluginCallOptions";
     private static final String BUNDLE_PLUGIN_CALL_BUNDLE_KEY = "capacitorLastPluginCallBundle";
+    private static final String BUNDLE_ACTIVITY_CALLS_KEY = "capacitorActivityCalls";
+    private static final String BUNDLE_ACTIVITY_CALL_CALLBACK_NAME_KEY = "callbackName";
+    private static final String BUNDLE_ACTIVITY_CALL_PLUGIN_ID_KEY = "pluginId";
+    private static final String BUNDLE_ACTIVITY_CALL_METHOD_NAME_KEY = "methodName";
+    private static final String BUNDLE_ACTIVITY_CALL_CALLBACK_ID_KEY = "callbackId";
+    private static final String BUNDLE_ACTIVITY_CALL_OPTIONS_KEY = "options";
+    private static final String BUNDLE_ACTIVITY_CALL_OPTIONS_FILE_KEY = "optionsFile";
+    private static final String BUNDLE_ACTIVITY_CALL_OPTIONS_BYTES_KEY = "optionsBytes";
+    private static final String BUNDLE_ACTIVITY_CALL_PLUGIN_STATE_KEY = "pluginState";
     private static final String LAST_BINARY_VERSION_CODE = "lastBinaryVersionCode";
     private static final String LAST_BINARY_VERSION_NAME = "lastBinaryVersionName";
     private static final String MINIMUM_ANDROID_WEBVIEW_ERROR = "System WebView is not supported";
+    private static final int MAX_ACTIVITY_CALLS = 10;
+    private static final int MAX_ACTIVITY_OPTIONS_BYTES_IN_BUNDLE = 256 * 1024;
+    private static final String ACTIVITY_CALL_LIMIT_ERROR = "Too many plugin calls are waiting for activity results.";
+    private static final String ACTIVITY_CALL_OPTIONS_FILE_PREFIX = "capacitor-activity-call-";
 
     // The name of the directory we use to look for index.html and the rest of our web assets
     public static final String DEFAULT_WEB_ASSET_DIR = "public";
@@ -139,9 +160,13 @@ public class Bridge {
     // The call IDs of saved plugin calls with associated plugin id for handling permissions
     private Map<String, LinkedList<String>> savedPermissionCallIds = new HashMap<>();
 
-    // Store a plugin that started a new activity, in case we need to resume
-    // the app and return that data back
-    private PluginCall pluginCallForLastActivity;
+    // Calls waiting for activity results, grouped by the callback method that will receive the result.
+    private final Map<String, Deque<PluginCall>> savedActivityCallsByCallback = new HashMap<>();
+    private final Deque<PluginCall> savedActivityCallsInOrder = new ArrayDeque<>();
+    private final Map<String, String> savedActivityCallCallbackNames = new HashMap<>();
+    private final Map<String, String> savedActivityCallOptionFiles = new HashMap<>();
+    private PluginCall legacyActivityCall;
+    private int savedActivityCallCount;
 
     // Any URI that was passed to the app on start
     private Uri intentUri;
@@ -524,6 +549,15 @@ public class Bridge {
 
     public void reset() {
         savedCalls = new HashMap<>();
+        synchronized (this) {
+            savedActivityCallsByCallback.clear();
+            savedActivityCallsInOrder.clear();
+            savedActivityCallCallbackNames.clear();
+            deleteActivityCallOptionFiles();
+            savedActivityCallOptionFiles.clear();
+            legacyActivityCall = null;
+            savedActivityCallCount = 0;
+        }
         for (PluginHandle handle : this.plugins.values()) {
             handle.getInstance().removeAllListeners();
         }
@@ -852,14 +886,64 @@ public class Bridge {
         return this.savedCalls.get(callbackId);
     }
 
-    PluginCall getPluginCallForLastActivity() {
-        PluginCall pluginCallForLastActivity = this.pluginCallForLastActivity;
-        this.pluginCallForLastActivity = null;
-        return pluginCallForLastActivity;
+    synchronized boolean saveActivityCall(PluginCall call, String callbackName) {
+        if (savedActivityCallCount >= MAX_ACTIVITY_CALLS) {
+            call.reject(ACTIVITY_CALL_LIMIT_ERROR, "ACTIVITY_CALL_LIMIT");
+            return false;
+        }
+
+        String callbackKey = getActivityCallbackKey(call.getPluginId(), callbackName);
+        savedActivityCallsByCallback.computeIfAbsent(callbackKey, (key) -> new ArrayDeque<>()).addLast(call);
+        savedActivityCallsInOrder.addLast(call);
+        savedActivityCallCallbackNames.put(call.getCallbackId(), callbackName);
+        savedActivityCallCount++;
+        return true;
     }
 
-    void setPluginCallForLastActivity(PluginCall pluginCallForLastActivity) {
-        this.pluginCallForLastActivity = pluginCallForLastActivity;
+    synchronized PluginCall getActivityCall(String pluginId, String callbackName) {
+        String callbackKey = getActivityCallbackKey(pluginId, callbackName);
+        Deque<PluginCall> calls = savedActivityCallsByCallback.get(callbackKey);
+        PluginCall call = calls != null ? calls.pollLast() : null;
+
+        if (call != null) {
+            removeActivityCall(call);
+        } else if (legacyActivityCall != null) {
+            call = legacyActivityCall;
+            legacyActivityCall = null;
+            removeActivityCall(call);
+        }
+
+        return call;
+    }
+
+    synchronized PluginCall getLastActivityCallForPlugin(String pluginId) {
+        Iterator<PluginCall> calls = savedActivityCallsInOrder.descendingIterator();
+        while (calls.hasNext()) {
+            PluginCall call = calls.next();
+            if (pluginId.equals(call.getPluginId())) {
+                return call;
+            }
+        }
+        return null;
+    }
+
+    private void removeActivityCall(PluginCall call) {
+        String callbackName = savedActivityCallCallbackNames.remove(call.getCallbackId());
+        String callbackKey = getActivityCallbackKey(call.getPluginId(), callbackName);
+        Deque<PluginCall> calls = savedActivityCallsByCallback.get(callbackKey);
+        if (calls != null) {
+            calls.remove(call);
+            if (calls.isEmpty()) {
+                savedActivityCallsByCallback.remove(callbackKey);
+            }
+        }
+        savedActivityCallsInOrder.remove(call);
+        deleteActivityCallOptionFile(call.getCallbackId());
+        savedActivityCallCount--;
+    }
+
+    private String getActivityCallbackKey(String pluginId, String callbackName) {
+        return String.valueOf(pluginId) + '\0' + String.valueOf(callbackName);
     }
 
     /**
@@ -969,6 +1053,224 @@ public class Bridge {
      * @param savedInstanceState
      */
     public void restoreInstanceState(Bundle savedInstanceState) {
+        ArrayList<Bundle> savedCalls = getSavedActivityCalls(savedInstanceState);
+        if (savedCalls != null) {
+            restoreActivityCalls(savedCalls);
+        } else {
+            restoreLegacyActivityCall(savedInstanceState);
+        }
+    }
+
+    public void saveInstanceState(Bundle outState) {
+        Logger.debug("Saving instance state!");
+
+        ArrayList<Bundle> activityCalls = new ArrayList<>();
+        int optionsBytesInBundle = 0;
+        synchronized (this) {
+            for (PluginCall call : savedActivityCallsInOrder) {
+                Bundle savedCall = saveActivityCall(call, optionsBytesInBundle);
+                if (savedCall != null) {
+                    optionsBytesInBundle += savedCall.getInt(BUNDLE_ACTIVITY_CALL_OPTIONS_BYTES_KEY, 0);
+                    savedCall.remove(BUNDLE_ACTIVITY_CALL_OPTIONS_BYTES_KEY);
+                    activityCalls.add(savedCall);
+                }
+            }
+        }
+
+        if (!activityCalls.isEmpty()) {
+            outState.putParcelableArrayList(BUNDLE_ACTIVITY_CALLS_KEY, activityCalls);
+        }
+    }
+
+    private Bundle saveActivityCall(PluginCall call, int optionsBytesInBundle) {
+        String callbackName = savedActivityCallCallbackNames.get(call.getCallbackId());
+        Bundle ret = new Bundle();
+        ret.putString(BUNDLE_ACTIVITY_CALL_CALLBACK_NAME_KEY, callbackName);
+        ret.putString(BUNDLE_ACTIVITY_CALL_PLUGIN_ID_KEY, call.getPluginId());
+        ret.putString(BUNDLE_ACTIVITY_CALL_METHOD_NAME_KEY, call.getMethodName());
+        ret.putString(BUNDLE_ACTIVITY_CALL_CALLBACK_ID_KEY, call.getCallbackId());
+
+        String optionsJson = call.getData() != null ? call.getData().toString() : null;
+        Bundle pluginState = null;
+        PluginHandle handle = getPlugin(call.getPluginId());
+
+        if (handle != null) {
+            pluginState = handle.getInstance().saveInstanceStateForCall(call);
+            if (pluginState == null) {
+                Logger.error("Couldn't save " + call.getPluginId() + "'s Plugin " + call.getMethodName() + " call state");
+            }
+        }
+
+        if (pluginState != null && pluginState.containsKey(Plugin.BUNDLE_PERSISTED_OPTIONS_JSON_KEY)) {
+            optionsJson = pluginState.getString(Plugin.BUNDLE_PERSISTED_OPTIONS_JSON_KEY);
+        }
+
+        int optionsBytes = optionsJson != null ? optionsJson.getBytes(StandardCharsets.UTF_8).length : 0;
+        boolean storeOptionsInBundle = optionsBytesInBundle + optionsBytes <= MAX_ACTIVITY_OPTIONS_BYTES_IN_BUNDLE;
+
+        if (storeOptionsInBundle) {
+            ret.putInt(BUNDLE_ACTIVITY_CALL_OPTIONS_BYTES_KEY, optionsBytes);
+        }
+
+        if (optionsJson != null && storeOptionsInBundle) {
+            if (pluginState != null) {
+                pluginState.remove(Plugin.BUNDLE_PERSISTED_OPTIONS_JSON_KEY);
+            }
+            ret.putString(BUNDLE_ACTIVITY_CALL_OPTIONS_KEY, optionsJson);
+        } else if (optionsJson != null) {
+            String optionsFile = writeActivityCallOptions(call.getCallbackId(), optionsJson);
+            if (optionsFile == null) {
+                call.reject("Unable to persist plugin call options.", "ACTIVITY_CALL_SAVE_FAILED");
+                return null;
+            }
+            if (pluginState != null) {
+                pluginState.remove(Plugin.BUNDLE_PERSISTED_OPTIONS_JSON_KEY);
+            }
+            ret.putString(BUNDLE_ACTIVITY_CALL_OPTIONS_FILE_KEY, optionsFile);
+            savedActivityCallOptionFiles.put(call.getCallbackId(), optionsFile);
+        }
+
+        if (pluginState != null) {
+            ret.putBundle(BUNDLE_ACTIVITY_CALL_PLUGIN_STATE_KEY, pluginState);
+        }
+
+        return ret;
+    }
+
+    @SuppressWarnings("deprecation")
+    private ArrayList<Bundle> getSavedActivityCalls(Bundle savedInstanceState) {
+        return savedInstanceState.getParcelableArrayList(BUNDLE_ACTIVITY_CALLS_KEY);
+    }
+
+    private String writeActivityCallOptions(String callbackId, String optionsJson) {
+        File file = getActivityCallOptionsFile(callbackId);
+        if (file == null) {
+            return null;
+        }
+
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(optionsJson.getBytes(StandardCharsets.UTF_8));
+            return file.getAbsolutePath();
+        } catch (IOException ex) {
+            Logger.error("Unable to persist plugin call options", ex);
+            return null;
+        }
+    }
+
+    private String readActivityCallOptions(String callbackId) {
+        File file = getActivityCallOptionsFile(callbackId);
+        if (file == null) {
+            return null;
+        }
+
+        try {
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            Logger.error("Unable to read plugin call options", ex);
+            return null;
+        } finally {
+            deleteActivityCallOptionFile(callbackId);
+        }
+    }
+
+    private File getActivityCallOptionsFile(String callbackId) {
+        String fileName = ACTIVITY_CALL_OPTIONS_FILE_PREFIX + Integer.toHexString(callbackId.hashCode()) + ".json";
+        File cacheDir = context.getCacheDir();
+        return cacheDir != null ? new File(cacheDir, fileName) : null;
+    }
+
+    private void deleteActivityCallOptionFile(String callbackId) {
+        String optionsFile = savedActivityCallOptionFiles.remove(callbackId);
+        if (optionsFile != null) {
+            new File(optionsFile).delete();
+            return;
+        }
+        File file = getActivityCallOptionsFile(callbackId);
+        if (file != null) {
+            file.delete();
+        }
+    }
+
+    private void deleteActivityCallOptionFiles() {
+        for (String optionsFile : savedActivityCallOptionFiles.values()) {
+            new File(optionsFile).delete();
+        }
+    }
+
+    private void restoreActivityCalls(ArrayList<Bundle> savedCalls) {
+        Map<String, Bundle> pluginStates = new LinkedHashMap<>();
+        int restoredCount = 0;
+
+        for (Bundle savedCall : savedCalls) {
+            PluginCall call = restoreActivityCall(savedCall);
+            if (call == null) {
+                continue;
+            }
+
+            if (restoredCount >= MAX_ACTIVITY_CALLS) {
+                call.reject(ACTIVITY_CALL_LIMIT_ERROR, "ACTIVITY_CALL_LIMIT");
+                continue;
+            }
+
+            String callbackName = savedCall.getString(BUNDLE_ACTIVITY_CALL_CALLBACK_NAME_KEY);
+            String callbackKey = getActivityCallbackKey(call.getPluginId(), callbackName);
+            synchronized (this) {
+                savedActivityCallsByCallback.computeIfAbsent(callbackKey, (key) -> new ArrayDeque<>()).addLast(call);
+                savedActivityCallsInOrder.addLast(call);
+                savedActivityCallCallbackNames.put(call.getCallbackId(), callbackName);
+                if (callbackName == null) {
+                    legacyActivityCall = call;
+                }
+                savedActivityCallCount++;
+            }
+            saveCall(call);
+
+            Bundle pluginState = savedCall.getBundle(BUNDLE_ACTIVITY_CALL_PLUGIN_STATE_KEY);
+            if (pluginState != null) {
+                pluginStates.put(call.getPluginId(), pluginState);
+            }
+            restoredCount++;
+        }
+
+        for (Map.Entry<String, Bundle> entry : pluginStates.entrySet()) {
+            PluginHandle handle = getPlugin(entry.getKey());
+            if (handle != null) {
+                handle.getInstance().restoreState(entry.getValue());
+            } else {
+                Logger.error("Unable to restore plugin state for " + entry.getKey());
+            }
+        }
+    }
+
+    private PluginCall restoreActivityCall(Bundle savedCall) {
+        String pluginId = savedCall.getString(BUNDLE_ACTIVITY_CALL_PLUGIN_ID_KEY);
+        String methodName = savedCall.getString(BUNDLE_ACTIVITY_CALL_METHOD_NAME_KEY);
+        String callbackId = savedCall.getString(BUNDLE_ACTIVITY_CALL_CALLBACK_ID_KEY);
+        String optionsJson = savedCall.getString(BUNDLE_ACTIVITY_CALL_OPTIONS_KEY);
+        String optionsFile = savedCall.getString(BUNDLE_ACTIVITY_CALL_OPTIONS_FILE_KEY);
+        Bundle pluginState = savedCall.getBundle(BUNDLE_ACTIVITY_CALL_PLUGIN_STATE_KEY);
+
+        if (optionsJson == null && optionsFile != null && callbackId != null) {
+            optionsJson = readActivityCallOptions(callbackId);
+        }
+
+        if (optionsJson == null && pluginState != null) {
+            optionsJson = pluginState.getString(Plugin.BUNDLE_PERSISTED_OPTIONS_JSON_KEY);
+        }
+
+        try {
+            JSObject options = optionsJson != null ? new JSObject(optionsJson) : new JSObject();
+            if (callbackId == null) {
+                callbackId = PluginCall.CALLBACK_ID_DANGLING;
+            }
+            return new PluginCall(msgHandler, pluginId, callbackId, methodName, options, true);
+        } catch (JSONException ex) {
+            Logger.error("Unable to restore plugin call, unable to parse persisted JSON object", ex);
+            return null;
+        }
+    }
+
+    private void restoreLegacyActivityCall(Bundle savedInstanceState) {
         String lastPluginId = savedInstanceState.getString(BUNDLE_LAST_PLUGIN_ID_KEY);
         String lastPluginCallMethod = savedInstanceState.getString(BUNDLE_LAST_PLUGIN_CALL_METHOD_NAME_KEY);
         String lastOptionsJson = savedInstanceState.getString(BUNDLE_PLUGIN_CALL_OPTIONS_SAVED_KEY);
@@ -979,13 +1281,22 @@ public class Bridge {
                 try {
                     JSObject options = new JSObject(lastOptionsJson);
 
-                    pluginCallForLastActivity = new PluginCall(
+                    PluginCall call = new PluginCall(
                         msgHandler,
                         lastPluginId,
                         PluginCall.CALLBACK_ID_DANGLING,
                         lastPluginCallMethod,
-                        options
+                        options,
+                        true
                     );
+                    String callbackKey = getActivityCallbackKey(lastPluginId, null);
+                    synchronized (this) {
+                        savedActivityCallsByCallback.computeIfAbsent(callbackKey, (key) -> new ArrayDeque<>()).addLast(call);
+                        savedActivityCallsInOrder.addLast(call);
+                        savedActivityCallCallbackNames.put(call.getCallbackId(), null);
+                        legacyActivityCall = call;
+                        savedActivityCallCount++;
+                    }
                 } catch (JSONException ex) {
                     Logger.error("Unable to restore plugin call, unable to parse persisted JSON object", ex);
                 }
@@ -998,29 +1309,6 @@ public class Bridge {
                 lastPlugin.getInstance().restoreState(bundleData);
             } else {
                 Logger.error("Unable to restore last plugin call");
-            }
-        }
-    }
-
-    public void saveInstanceState(Bundle outState) {
-        Logger.debug("Saving instance state!");
-
-        // If there was a last PluginCall for a started activity, we need to
-        // persist it so we can load it again in case our app gets terminated
-        if (pluginCallForLastActivity != null) {
-            PluginCall call = pluginCallForLastActivity;
-            PluginHandle handle = getPlugin(call.getPluginId());
-
-            if (handle != null) {
-                Bundle bundle = handle.getInstance().saveInstanceState();
-                if (bundle != null) {
-                    outState.putString(BUNDLE_LAST_PLUGIN_ID_KEY, call.getPluginId());
-                    outState.putString(BUNDLE_LAST_PLUGIN_CALL_METHOD_NAME_KEY, call.getMethodName());
-                    outState.putString(BUNDLE_PLUGIN_CALL_OPTIONS_SAVED_KEY, call.getData().toString());
-                    outState.putBundle(BUNDLE_PLUGIN_CALL_BUNDLE_KEY, bundle);
-                } else {
-                    Logger.error("Couldn't save last " + call.getPluginId() + "'s Plugin " + call.getMethodName() + " call");
-                }
             }
         }
     }

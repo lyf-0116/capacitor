@@ -24,15 +24,21 @@ public class PluginCall {
     private final String callbackId;
     private final String methodName;
     private final JSObject data;
+    private final boolean restored;
 
     private boolean keepAlive = false;
 
     public PluginCall(MessageHandler msgHandler, String pluginId, String callbackId, String methodName, JSObject data) {
+        this(msgHandler, pluginId, callbackId, methodName, data, false);
+    }
+
+    PluginCall(MessageHandler msgHandler, String pluginId, String callbackId, String methodName, JSObject data, boolean restored) {
         this.msgHandler = msgHandler;
         this.pluginId = pluginId;
         this.callbackId = callbackId;
         this.methodName = methodName;
         this.data = data;
+        this.restored = restored;
     }
 
     public void successCallback(PluginResult successResult) {
@@ -143,6 +149,10 @@ public class PluginCall {
 
     public JSObject getData() {
         return this.data;
+    }
+
+    public boolean isRestored() {
+        return this.restored;
     }
 
     @Nullable

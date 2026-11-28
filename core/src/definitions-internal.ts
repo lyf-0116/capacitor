@@ -123,6 +123,7 @@ export interface PluginResult {
   error?: PluginResultError;
   pluginId?: string;
   save?: boolean;
+  restored?: boolean;
 }
 
 /**

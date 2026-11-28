@@ -45,7 +45,7 @@ public class Plugin {
 
     // The key we will use inside of a persisted Bundle for the JSON blob
     // for a plugin call options.
-    private static final String BUNDLE_PERSISTED_OPTIONS_JSON_KEY = "_json";
+    static final String BUNDLE_PERSISTED_OPTIONS_JSON_KEY = "_json";
 
     // Reference to the Bridge
     protected Bridge bridge;
@@ -66,7 +66,7 @@ public class Plugin {
      */
     private final Map<String, ActivityResultLauncher<String[]>> permissionLaunchers = new HashMap<>();
 
-    private String lastPluginCallId;
+    private PluginCall activityCallForState;
 
     // Stored results of an event if an event was fired and
     // no listeners were attached yet. Only stores the last value.
@@ -133,10 +133,12 @@ public class Plugin {
     }
 
     private void triggerActivityCallback(Method method, ActivityResult result) {
-        PluginCall savedCall = bridge.getSavedCall(lastPluginCallId);
+        PluginCall savedCall = bridge.getActivityCall(handle.getId(), method.getName());
         if (savedCall == null) {
-            savedCall = bridge.getPluginCallForLastActivity();
+            Logger.error("No plugin call found for activity callback: " + method.getName());
+            return;
         }
+
         // invoke the activity result callback
         try {
             method.setAccessible(true);
@@ -164,8 +166,9 @@ public class Plugin {
             // return when null since call was rejected in getLauncherOrReject
             return;
         }
-        bridge.setPluginCallForLastActivity(call);
-        lastPluginCallId = call.getCallbackId();
+        if (!bridge.saveActivityCall(call, callbackName)) {
+            return;
+        }
         bridge.saveCall(call);
         activityResultLauncher.launch(intent);
     }
@@ -739,15 +742,18 @@ public class Plugin {
 
     /**
      * Called before the app is destroyed to give a plugin the chance to
-     * save the last call options for a saved plugin. By default, this
-     * method saves the full JSON blob of the options call. Since Bundle sizes
-     * may be limited, plugins that expect to be called with large data
-     * objects (such as a file), should override this method and selectively
-     * store option values in a {@link Bundle} to avoid exceeding limits.
-     * @return a new {@link Bundle} with fields set from the options of the last saved {@link PluginCall}
+     * save the current activity call's options. By default, this method saves
+     * the full JSON blob of the call options. Since Bundle sizes may be limited,
+     * plugins that expect to be called with large data objects (such as a file),
+     * should override this method and selectively store option values in a
+     * {@link Bundle} to avoid exceeding limits.
+     * @return a new {@link Bundle} with fields set from the options of the current {@link PluginCall}
      */
     protected Bundle saveInstanceState() {
-        PluginCall savedCall = bridge.getSavedCall(lastPluginCallId);
+        PluginCall savedCall = activityCallForState;
+        if (savedCall == null && bridge != null && handle != null) {
+            savedCall = bridge.getLastActivityCallForPlugin(handle.getId());
+        }
 
         if (savedCall == null) {
             return null;
@@ -761,6 +767,26 @@ public class Plugin {
         }
 
         return ret;
+    }
+
+    /**
+     * Save state for a call that is waiting for an activity result.
+     * Subclasses that need call-specific state can override this overload.
+     *
+     * @param call the call waiting for an activity result
+     * @return a bundle containing the state needed to restore the call
+     */
+    protected Bundle saveInstanceState(PluginCall call) {
+        activityCallForState = call;
+        try {
+            return saveInstanceState();
+        } finally {
+            activityCallForState = null;
+        }
+    }
+
+    final Bundle saveInstanceStateForCall(PluginCall call) {
+        return saveInstanceState(call);
     }
 
     /**

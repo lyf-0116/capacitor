@@ -1050,15 +1050,23 @@ const initBridge = (w: any): void => {
       // get the stored call, if it exists
       try {
         const storedCall = callbacks.get(result.callbackId);
+        const isInvalidResult = result.success === undefined;
 
         if (storedCall) {
           // looks like we've got a stored call
 
-          if (result.error) {
+          if (!result.success) {
+            const errorData =
+              result.error ||
+              ({
+                message: 'Invalid plugin result received from native',
+                code: 'INVALID_PLUGIN_RESULT',
+              } as any);
+
             // ensure stacktraces by copying error properties to an Error
-            result.error = Object.keys(result.error).reduce((err, key) => {
+            result.error = Object.keys(errorData).reduce((err, key) => {
               // use any type to avoid importing util and compiling most of .ts files
-              (err as any)[key] = (result as any).error[key];
+              (err as any)[key] = errorData[key];
               return err;
             }, new cap.Exception(''));
           }
@@ -1082,12 +1090,16 @@ const initBridge = (w: any): void => {
             // around for a one time resolve promise
             callbacks.delete(result.callbackId);
           }
+        } else if (result.restored) {
+          win?.console?.warn(`Received restored result for expired callback id ${result.callbackId}`);
         } else if (!result.success && result.error) {
           // no stored callback, but if there was an error let's log it
           win?.console?.warn(result.error);
         }
 
-        if (result.save === false) {
+        if (result.save === false || !storedCall || isInvalidResult) {
+          // Native restored calls can outlive the JS page that created them.
+          // Drop any stale entry so an expired callback id cannot be reused.
           callbacks.delete(result.callbackId);
         }
       } catch (e) {

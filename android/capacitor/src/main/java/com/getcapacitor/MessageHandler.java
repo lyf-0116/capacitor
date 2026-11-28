@@ -76,6 +76,9 @@ public class MessageHandler {
             data.put("callbackId", call.getCallbackId());
             data.put("pluginId", call.getPluginId());
             data.put("methodName", call.getMethodName());
+            if (call.isRestored()) {
+                data.put("restored", true);
+            }
 
             boolean pluginResultInError = errorResult != null;
             if (pluginResultInError) {
@@ -90,6 +93,9 @@ public class MessageHandler {
             }
 
             boolean isValidCallbackId = !call.getCallbackId().equals(PluginCall.CALLBACK_ID_DANGLING);
+            if (call.isRestored()) {
+                bridge.getApp().fireRestoredResult(data);
+            }
             if (isValidCallbackId) {
                 if (bridge.getConfig().isUsingLegacyBridge()) {
                     legacySendResponseMessage(data);
@@ -98,7 +104,7 @@ public class MessageHandler {
                 } else {
                     legacySendResponseMessage(data);
                 }
-            } else {
+            } else if (!call.isRestored()) {
                 bridge.getApp().fireRestoredResult(data);
             }
         } catch (Exception ex) {
